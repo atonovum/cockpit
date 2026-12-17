@@ -28,6 +28,7 @@ use crate::{accounts, files, term, transcripts};
 pub const STATUSLINE: &str = "claude-statusline";
 pub const STREAM: &str = "claude-stream";
 pub const ROLLOUT: &str = "codex-rollout";
+pub const CODEX_LIVE: &str = "codex-app-server";
 pub const COPILOT: &str = "copilot-gh";
 pub const ANTIGRAVITY: &str = "antigravity-statusline";
 /// A reading from the command the config names for an agent (`usage.commands`), for a provider cockpit has no source of.
@@ -566,25 +567,30 @@ fn claude_account(path: &Path) -> Value {
     value
 }
 
-/// The rollouts of the last 8 days' folders (`sessions/YYYY/MM/DD`), newest first: only those folders are listed.
+/// Rollouts modified in the last 14 days anywhere under `sessions/`, newest first: catches resumed sessions whose
+/// file still lives in an older day folder (`YYYY/MM/DD`).
 fn rollouts(now: u64) -> Vec<(PathBuf, Stamp)> {
     let Some(root) = transcripts::root(Transcripts::Codex) else { return Vec::new() };
+    rollouts_in(&root, now)
+}
+
+fn rollouts_in(root: &Path, now: u64) -> Vec<(PathBuf, Stamp)> {
+    let cutoff = now.saturating_sub(14 * DAY);
     let mut out: Vec<(PathBuf, Stamp, u128)> = Vec::new();
-    for back in 0..=8u64 {
-        let Some(day) = local(now.saturating_sub(back * DAY)) else { continue };
-        let Ok(entries) = std::fs::read_dir(root.join(day.format("%Y/%m/%d").to_string())) else { continue };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if !(name.starts_with("rollout-") && name.ends_with(".jsonl")) {
-                continue;
+    walk(
+        root,
+        4,
+        &|name| name.starts_with("rollout-") && name.ends_with(".jsonl"),
+        &mut |path, modified_ms| {
+            if modified_ms < cutoff {
+                return;
             }
-            if let Ok(meta) = entry.metadata() {
+            if let Ok(meta) = std::fs::metadata(path) {
                 let stamp = stamp_of(&meta);
-                out.push((entry.path(), stamp, stamp.1));
+                out.push((path.to_path_buf(), stamp, stamp.1));
             }
-        }
-    }
+        },
+    );
     out.sort_by_key(|(_, _, modified)| std::cmp::Reverse(*modified));
     out.into_iter().map(|(path, stamp, _)| (path, stamp)).collect()
 }
@@ -608,9 +614,109 @@ fn walk(dir: &Path, depth: usize, wanted: &dyn Fn(&str) -> bool, found: &mut dyn
     }
 }
 
-/// The newest rollouts' limits: each window's newest reading among the latest few rollouts (a bucket may have been read
-/// in an older one), the plan and credits of the newest; a file is read again only when it changed.
+/// Parses Codex's live `account/rateLimits/read` response from `codex app-server`.
+pub fn from_codex_app_server(result: &Value, as_of: u64) -> Option<Codex> {
+    let limits = result.get("rateLimits").filter(|v| v.is_object())?;
+    let label = limits["limitName"].as_str().filter(|l| !l.is_empty()).map(str::to_string);
+    let windows: Vec<Window> = ["primary", "secondary"]
+        .iter()
+        .map(|k| &limits[*k])
+        .filter(|w| w.is_object())
+        .map(|w| {
+            let minutes = w["windowDurationMins"].as_u64();
+            let name = minutes.map(minutes_name).unwrap_or_else(|| "limit".into());
+            let pct = w["usedPercent"].as_f64();
+            let status = if limits["rateLimitReachedType"].is_string() {
+                Some("rejected".to_string())
+            } else if pct.is_some_and(|p| p >= 100.0) {
+                Some("rejected".to_string())
+            } else if pct.is_some_and(|p| p >= WARN) {
+                Some("allowed_warning".to_string())
+            } else {
+                None
+            };
+            Window {
+                agent: agent_of(CODEX_LIVE),
+                name: label.as_ref().map_or_else(|| name.clone(), |l| format!("{name} {l}")),
+                percent: pct,
+                status,
+                resets_at: ms_of(&w["resetsAt"]),
+                length: minutes.map(|m| m * 60_000),
+                as_of,
+                source: CODEX_LIVE,
+                account: None,
+            }
+        })
+        .collect();
+    let plan = limits["planType"].as_str().filter(|p| !p.is_empty()).map(str::to_string);
+    (!windows.is_empty() || plan.is_some()).then_some(Codex { windows, plan, credits: limits["credits"].clone() })
+}
+
+/// Live Codex rate limits via `codex app-server` (`account/rateLimits/read`), cached for 3 minutes.
+fn codex_live(now: u64) -> Option<Codex> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    static LAST: Kept<Option<(u64, Option<Codex>)>> = OnceLock::new();
+    let mut last = lock(&LAST);
+    if let Some((at, reading)) = last.as_ref()
+        && now.saturating_sub(*at) < 3 * 60_000
+    {
+        return reading.clone();
+    }
+    let Some(bin) = agent::get("codex").filter(|a| a.installed()).map(|a| a.path()) else {
+        *last = Some((now, None));
+        return None;
+    };
+    let mut cmd = Command::new(bin);
+    cmd.arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        *last = Some((now, None));
+        return None;
+    };
+    let mut stdin_guard = child.stdin.take();
+    if let Some(stdin) = stdin_guard.as_mut() {
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"cockpit","version":"1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#,
+        ];
+        for line in msgs {
+            if writeln!(stdin, "{line}").is_err() {
+                break;
+            }
+        }
+        let _ = stdin.flush();
+    }
+    let reading = child.stdout.take().and_then(|stdout| {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                if v["id"] == 2 {
+                    let _ = tx.send(v.get("result").cloned());
+                    break;
+                }
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(6)).ok().flatten().and_then(|res| from_codex_app_server(&res, now))
+    });
+    drop(stdin_guard);
+    let _ = child.kill();
+    let _ = child.wait();
+    *last = Some((now, reading.clone()));
+    reading
+}
+
+/// Live Codex limits via `codex app-server` first, falling back to the newest rollouts' limits (including resumed
+/// sessions in older day folders).
 fn codex_now(now: u64) -> Option<Codex> {
+    if let Some(live) = codex_live(now)
+        && !live.windows.is_empty()
+    {
+        return Some(live);
+    }
     static READ: Kept<HashMap<PathBuf, (Stamp, Option<Codex>)>> = OnceLock::new();
     let files = rollouts(now);
     let mut read = lock(&READ);
@@ -3725,5 +3831,37 @@ mod tests {
         assert_eq!(five.source, ANTIGRAVITY);
         let tp = agy.windows.iter().find(|w| w.name == "5h 3p").unwrap();
         assert_eq!(tp.status.as_deref(), Some("rejected"));
+    }
+
+    #[test]
+    fn codex_app_server_and_resumed_older_rollout_both_read_limits() {
+        let res = json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "planType": "plus",
+                "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": (NOW / 1000) + 3600},
+                "secondary": {"usedPercent": 89, "windowDurationMins": 10080, "resetsAt": (NOW / 1000) + 86400},
+                "credits": {"hasCredits": false}
+            }
+        });
+        let live = from_codex_app_server(&res, NOW).unwrap();
+        assert_eq!(live.plan.as_deref(), Some("plus"));
+        assert_eq!(live.windows.len(), 2);
+        assert_eq!(live.windows[0].name, "5h");
+        assert_eq!(live.windows[0].percent, Some(20.0));
+        assert_eq!(live.windows[0].source, CODEX_LIVE);
+        assert_eq!(live.windows[1].name, "7d");
+        assert_eq!(live.windows[1].percent, Some(89.0));
+
+        // A resumed rollout living in an older YYYY/MM/DD folder still gets found by mtime.
+        let dir = tempfile::tempdir().unwrap();
+        let old_dir = dir.path().join("2025/01/01");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let file = old_dir.join("rollout-2025-01-01T10-00-00-01a24535-7578-7233-8a95-67e642c9c10d.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let found = rollouts_in(dir.path(), now_ms);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, file);
     }
 }

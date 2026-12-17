@@ -2005,7 +2005,7 @@ const REPORTS: &[(&str, Reports)] = &[
         Reports {
             short: "Codex",
             letter: "X",
-            sources: &[("codex-rollout", "Codex's session log")],
+            sources: &[("codex-app-server", "Codex's live rate limits"), ("codex-rollout", "Codex's session log")],
             account: "ChatGPT {plan} plan",
             signed_out: "",
             account_in: "",

@@ -13,7 +13,7 @@ The source checks and their limits are recorded in the lane evidence journal.
 | Herdr kind / table id | Row name | Start | Resume | Fork | Headless / routines | Transcripts, search and tokens | Limits | Model argument / discovery | Reference |
 |---|---|---|---|---|---|---|---|---|---|
 | `claude` | Claude Code | Yes | Yes | Yes | Yes | Claude (local files) | Statusline + driven events | Yes / manual name | [Upstream](https://code.claude.com/docs/en/cli-reference) |
-| `codex` | Codex | Yes | Yes | Yes | Yes | Codex (local files) | Local rollout | Yes / manual name | [Upstream](https://developers.openai.com/codex/cli/reference/) |
+| `codex` | Codex | Yes | Yes | Yes | Yes | Codex (local files) | Live app-server + Local rollout | Yes / manual name | [Upstream](https://developers.openai.com/codex/cli/reference/) |
 | `pi` | Pi | Yes | Yes | Yes | Yes | Pi (local files) | Not reported | Yes / CLI list | [Upstream](https://github.com/earendil-works/pi) |
 | `omp` | Oh My Pi | Yes | Yes | Yes | Yes | Omp (local files) | Not reported | Yes / CLI list | [Upstream](https://github.com/can1357/oh-my-pi/blob/main/docs/cli-reference.md) |
 | `copilot` | GitHub Copilot CLI | Yes | Yes | Off | Yes | Copilot (local files) | Not reported | Yes / manual name | [Upstream](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) |
