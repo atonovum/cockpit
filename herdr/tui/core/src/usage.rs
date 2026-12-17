@@ -29,6 +29,7 @@ pub const STATUSLINE: &str = "claude-statusline";
 pub const STREAM: &str = "claude-stream";
 pub const ROLLOUT: &str = "codex-rollout";
 pub const COPILOT: &str = "copilot-gh";
+pub const ANTIGRAVITY: &str = "antigravity-statusline";
 /// A reading from the command the config names for an agent (`usage.commands`), for a provider cockpit has no source of.
 pub const COMMAND: &str = "usage-command";
 
@@ -437,6 +438,8 @@ pub struct Inputs {
     pub codex: Option<Codex>,
     /// Copilot's windows and plan, from GitHub through `gh`.
     pub copilot: Option<Codex>,
+    /// Antigravity's windows and plan, from its status line cache (`~/.cache/over9k/usage/antigravity.json`).
+    pub antigravity: Option<Codex>,
     /// What each `usage.commands` command printed.
     pub commanded: Vec<Window>,
     /// Claude Code's `oauthAccount`: null when its file is missing, `false` when it holds no account.
@@ -826,6 +829,72 @@ fn demo(now: u64) -> Option<Inputs> {
     Some(Inputs { statusline, statuslines, stream, codex, claude_account: u["claude_account"].clone(), accounts, installed, ..Inputs::default() })
 }
 
+/// Antigravity's quota from `~/.cache/over9k/usage/antigravity.json` (written by agy-statusline.sh).
+pub fn antigravity_reading(path: &Path) -> Option<Codex> {
+    let data = std::fs::read(path).ok()?;
+    let v: Value = serde_json::from_slice(&data).ok()?;
+    let quota = v["quota"].as_object()?;
+    let as_of = ms_of(&v["at"]).or_else(|| {
+        std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64)
+    })?;
+    let specs: &[(&str, &str, u64)] = &[
+        ("gemini-5h", "5h", 5 * HOUR),
+        ("gemini-weekly", "7d", 7 * DAY),
+        ("3p-5h", "5h 3p", 5 * HOUR),
+        ("3p-weekly", "7d 3p", 7 * DAY),
+    ];
+    let mut windows = Vec::new();
+    for (key, name, length) in specs {
+        let Some(bucket) = quota.get(*key).and_then(Value::as_object) else { continue };
+        let Some(rem) = bucket.get("remaining_fraction").and_then(Value::as_f64) else { continue };
+        let pct = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
+        let resets_at = bucket
+            .get("reset_time")
+            .and_then(ms_of)
+            .or_else(|| bucket.get("reset_in_seconds").and_then(Value::as_u64).map(|s| as_of + s * 1000));
+        let status = if rem <= 0.0 {
+            Some("rejected".to_string())
+        } else if pct >= WARN {
+            Some("allowed_warning".to_string())
+        } else {
+            Some("allowed".to_string())
+        };
+        windows.push(Window {
+            agent: agent_of(ANTIGRAVITY),
+            name: (*name).to_string(),
+            percent: Some(pct),
+            status,
+            resets_at,
+            length: Some(*length),
+            as_of,
+            source: ANTIGRAVITY,
+            account: None,
+        });
+    }
+    let plan = v["plan"].as_str().filter(|p| !p.trim().is_empty()).map(|p| p.trim().to_string());
+    (!windows.is_empty() || plan.is_some()).then_some(Codex { windows, plan, credits: Value::Null })
+}
+
+fn antigravity_now() -> Option<Codex> {
+    static LAST: Kept<Option<(PathBuf, Stamp, Option<Codex>)>> = OnceLock::new();
+    let path = std::env::var_os("ANTIGRAVITY_USAGE_FILE")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| files::home().join(".cache/over9k/usage/antigravity.json"));
+    let Ok(meta) = std::fs::metadata(&path) else { return None };
+    let stamp = stamp_of(&meta);
+    let mut last = lock(&LAST);
+    if let Some((was_path, was_stamp, reading)) = last.as_ref()
+        && *was_path == path
+        && *was_stamp == stamp
+    {
+        return reading.clone();
+    }
+    let reading = antigravity_reading(&path);
+    *last = Some((path, stamp, reading.clone()));
+    reading
+}
+
 /// What the sources say: the demo world's when one is set, else the files, each read again only when it changed.
 fn gather(now: u64) -> Inputs {
     if let Some(inputs) = demo(now) {
@@ -834,6 +903,7 @@ fn gather(now: u64) -> Inputs {
     let (statusline, statusline_error) = statusline_file(&files::cache().join("limits.json"));
     let installed = installed(now);
     let copilot = if installed.iter().any(|a| a == "copilot") { copilot_now(now) } else { None };
+    let antigravity = antigravity_now();
     let accounts = accounts::all();
     let default = accounts.iter().find(|a| a.default).map(|a| a.dir.clone()).unwrap_or_else(accounts::default_dir);
     Inputs {
@@ -843,6 +913,7 @@ fn gather(now: u64) -> Inputs {
         stream: Vec::new(),
         codex: codex_now(now),
         copilot,
+        antigravity,
         commanded: commanded_now(now),
         claude_account: claude_account(&accounts::settings_file(&default)),
         accounts,
@@ -992,6 +1063,8 @@ fn identity_of(agent: &str, inputs: &Inputs) -> Value {
         inputs.codex.as_ref()
     } else if has_source(Some(reports), COPILOT) {
         inputs.copilot.as_ref()
+    } else if has_source(Some(reports), ANTIGRAVITY) {
+        inputs.antigravity.as_ref()
     } else {
         None
     };
@@ -1039,7 +1112,7 @@ pub fn providers(inputs: &Inputs, now: u64) -> Vec<Provider> {
     for w in readings.iter_mut().filter(|_| several.is_empty()) {
         w.account = None;
     }
-    for reading in [&inputs.codex, &inputs.copilot].into_iter().flatten() {
+    for reading in [&inputs.codex, &inputs.copilot, &inputs.antigravity].into_iter().flatten() {
         readings.extend(reading.windows.iter().cloned());
     }
     readings.extend(inputs.commanded.iter().cloned());
@@ -1727,7 +1800,7 @@ fn started(path: &Path) -> String {
     let _ = std::fs::File::open(path).map(|f| f.take(64 * 1024).read_to_end(&mut head));
     head.split(|b| *b == b'\n')
         .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
-        .find_map(|v| v["timestamp"].as_str().map(str::to_string))
+        .find_map(|v| v["timestamp"].as_str().or_else(|| v["created_at"].as_str()).map(str::to_string))
         .unwrap_or_default()
 }
 
@@ -1735,7 +1808,14 @@ fn started(path: &Path) -> String {
 pub fn counts_tokens(kind: Transcripts) -> bool {
     matches!(
         kind,
-        Transcripts::Claude | Transcripts::Codex | Transcripts::Pi | Transcripts::Omp | Transcripts::Qwen | Transcripts::Copilot | Transcripts::Gemini
+        Transcripts::Claude
+            | Transcripts::Codex
+            | Transcripts::Pi
+            | Transcripts::Omp
+            | Transcripts::Qwen
+            | Transcripts::Copilot
+            | Transcripts::Gemini
+            | Transcripts::Antigravity
     )
 }
 
@@ -1744,6 +1824,7 @@ fn layout(kind: Transcripts) -> (usize, fn(&str) -> bool) {
     match kind {
         Transcripts::Codex => (4, |name| name.ends_with(".jsonl")),
         Transcripts::Copilot => (1, |name| name == "events.jsonl"),
+        Transcripts::Antigravity => (3, |name| name == "transcript.jsonl"),
         _ => (3, |name| name.ends_with(".jsonl")),
     }
 }
@@ -1873,6 +1954,7 @@ fn scan_file(s: &mut Scanner, path: &Path, agent: &str, kind: Transcripts, start
                 Transcripts::Qwen => qwen_line(&mut f, &mut s.counted, &line),
                 Transcripts::Copilot => copilot_line(&mut f, &mut s.counted, &line),
                 Transcripts::Gemini => gemini_line(&mut f, &line),
+                Transcripts::Antigravity => antigravity_line(&mut f, &mut s.counted, &line),
                 _ => {}
             }
         }
@@ -2114,6 +2196,31 @@ fn gemini_totals(f: &mut Scanned, counted: &mut HashSet<u64>) {
         add_call(f, date, v["model"].as_str(), t, None);
     }
     f.gemini_calls = calls;
+}
+
+/// An Antigravity CLI `PLANNER_RESPONSE` record's tokens (`input_tokens`, `output_tokens`, `cache_read_tokens`).
+fn antigravity_line(f: &mut Scanned, counted: &mut HashSet<u64>, line: &[u8]) {
+    if !contains(line, b"\"PLANNER_RESPONSE\"") {
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
+    if v["type"] != "PLANNER_RESPONSE" {
+        return;
+    }
+    let stamp = v["created_at"].as_str().unwrap_or_default();
+    let step = v["step_index"].as_u64().map(|n| n.to_string()).unwrap_or_default();
+    let session = f.session.clone();
+    if !first_time(f, counted, &[b"antigravity", session.as_bytes(), step.as_bytes(), stamp.as_bytes()]) {
+        return;
+    }
+    let Some(date) = date_of(stamp) else { return };
+    let t = Tokens {
+        input: v["input_tokens"].as_u64().unwrap_or(0),
+        output: v["output_tokens"].as_u64().unwrap_or(0),
+        cache_read: v["cache_read_tokens"].as_u64().unwrap_or(0),
+        ..Tokens::default()
+    };
+    add_call(f, date, v["model"].as_str(), t, None);
 }
 
 /// A Copilot CLI `assistant.usage` event (github/copilot-sdk `session-events`); its model is the event's, else the
@@ -3584,5 +3691,39 @@ mod tests {
         }
         let five = Window { name: "5h".into(), length: Some(5 * HOUR), resets_at: Some(mon + HOUR), ..seven(mon) };
         assert!((five.elapsed_with(mon, true).unwrap() - 0.8).abs() < 1e-9, "only the 7-day window counts weekdays");
+    }
+
+    #[test]
+    fn antigravity_statusline_file_maps_windows_and_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("antigravity.json");
+        let now_sec = NOW / 1000;
+        let reset_iso = chrono::DateTime::from_timestamp((now_sec + 3600) as i64, 0).unwrap().to_rfc3339();
+        std::fs::write(
+            &file,
+            json!({
+                "at": now_sec,
+                "plan": "Google AI Pro",
+                "quota": {
+                    "gemini-5h": {"remaining_fraction": 0.7, "reset_time": reset_iso, "reset_in_seconds": 3600},
+                    "gemini-weekly": {"remaining_fraction": 0.9, "reset_time": reset_iso, "reset_in_seconds": 3600},
+                    "3p-5h": {"remaining_fraction": 0.0, "reset_time": reset_iso, "reset_in_seconds": 3600}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let reading = antigravity_reading(&file).unwrap();
+        assert_eq!(reading.plan.as_deref(), Some("Google AI Pro"));
+        assert_eq!(reading.windows.len(), 3);
+        let inputs = Inputs { antigravity: Some(reading), installed: vec!["antigravity-cli".into()], ..Inputs::default() };
+        let agy = providers(&inputs, NOW).into_iter().find(|p| p.agent == "antigravity-cli").unwrap();
+        assert_eq!(agy.name, "Antigravity");
+        assert_eq!(agy.windows.len(), 3);
+        let five = agy.windows.iter().find(|w| w.name == "5h").unwrap();
+        assert!((five.percent.unwrap() - 30.0).abs() < 1e-6);
+        assert_eq!(five.source, ANTIGRAVITY);
+        let tp = agy.windows.iter().find(|w| w.name == "5h 3p").unwrap();
+        assert_eq!(tp.status.as_deref(), Some("rejected"));
     }
 }

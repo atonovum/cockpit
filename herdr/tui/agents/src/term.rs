@@ -244,6 +244,10 @@ fn app_live(t: &Value, core: &Value, place: Place) -> Option<Live> {
     let labels = &found.got["labels"];
     // The app labels each terminal `Space / Tab`.
     let (space, tab) = core["where"].as_str().map(|w| w.rsplit_once(" / ").unwrap_or((w, ""))).unwrap_or_default();
+    let context = context_of(agent.as_ref(), found.transcript.as_deref()).or_else(|| {
+        agent.as_ref().filter(|a| a.transcripts == Transcripts::Antigravity)?;
+        antigravity_meta_of(&address).and_then(|v| v["context"].as_f64()).map(f64::round)
+    });
     Some(Live {
         handle,
         cwd: or(cwd, found.got["cwd"].as_str()),
@@ -257,7 +261,7 @@ fn app_live(t: &Value, core: &Value, place: Place) -> Option<Live> {
         agent: agent_id(&program),
         program,
         status,
-        context: context_of(agent.as_ref(), found.transcript.as_deref()),
+        context,
         session: found.session,
         transcript: found.transcript,
         pid: found.got["pid"].as_u64().map(|p| p as u32),
@@ -305,6 +309,12 @@ fn app_session(handle: &str, address: &str, agent: Option<&Agent>, cwd: &str, fr
     let cwd = if cwd.is_empty() { got["cwd"].as_str().unwrap_or_default() } else { cwd };
     let reported = got["agent_session"].as_str().or(got["agent_session"]["value"].as_str());
     let agent = agent.cloned().or_else(|| foreground_agent(&got));
+    let agy_session = agent
+        .as_ref()
+        .filter(|a| a.transcripts == Transcripts::Antigravity)
+        .and_then(|_| antigravity_meta_of(address))
+        .and_then(|v| v["conversation"].as_str().filter(|s| !s.is_empty()).map(str::to_string));
+    let reported = reported.or(agy_session.as_deref());
     let (session, transcript) = match &agent {
         Some(a) => which(a, reported, None, pid, &argv, cwd, got["created_ms"].as_u64().unwrap_or(0)),
         None => (None, None),
@@ -362,6 +372,12 @@ pub fn which(
 fn claude_session_of(pid: u64) -> Option<String> {
     let v = files::load(&transcripts::claude_home().join(format!("sessions/{pid}.json")))?;
     v["sessionId"].as_str().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// The metadata Antigravity's status line notes for a Herdr terminal: `~/.cache/over9k/agents/<id>.json`.
+fn antigravity_meta_of(address: &str) -> Option<Value> {
+    let bare = address.rsplit('/').next().filter(|s| !s.is_empty())?;
+    files::load(&files::home().join(".cache/over9k/agents").join(format!("{bare}.json")))
 }
 
 fn agent_id(program: &str) -> String {

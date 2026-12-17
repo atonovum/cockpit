@@ -28,7 +28,7 @@ The source checks and their limits are recorded in the lane evidence journal.
 | `letta` | Letta Code | Yes | Yes | Off | Yes | Off | Not reported | Yes / manual name | [Upstream](https://github.com/letta-ai/letta-code) |
 | `cursor` | Cursor Agent | Yes | Yes | Off | Yes | Off | Not reported | Yes / manual name | [Upstream](https://docs.cursor.com/en/cli/reference/parameters) |
 | `mastracode` | Mastra Code | Yes | Yes | Yes | Yes | Off | Not reported | Yes / manual name | [Upstream](https://code.mastra.ai/) |
-| `agy / antigravity-cli` | Antigravity | Yes | Yes | Off | Yes | Off | Not reported | Yes / CLI list | [Upstream](https://antigravity.google/docs/getting-started?tab=cli) |
+| `agy / antigravity-cli` | Antigravity | Yes | Yes | Off | Yes | Antigravity (local files) | Statusline (`antigravity.json`) | Yes / CLI list | [Upstream](https://antigravity.google/docs/getting-started?tab=cli) |
 | `grok` | Grok | Yes | Yes | Yes | Yes | Off | Not reported | Yes / manual name | [Upstream](https://docs.x.ai/) |
 | `gemini` | Gemini CLI | Yes | Yes | Off | Yes | Gemini (local files) | Not reported | Yes / manual name | [Upstream](https://github.com/google-gemini/gemini-cli) |
 | `cline` | Cline | Yes | Yes | Off | Yes | Off | Not reported | Yes / manual name | [Upstream](https://github.com/cline/cline/blob/main/apps/cli/src/commands/program.ts) |

@@ -194,8 +194,16 @@ impl Transcript {
 pub type Stamp = (u64, u128);
 
 /// Every format with a reader.
-pub const KINDS: [Transcripts; 7] =
-    [Transcripts::Claude, Transcripts::Codex, Transcripts::Pi, Transcripts::Omp, Transcripts::Qwen, Transcripts::Copilot, Transcripts::Gemini];
+pub const KINDS: [Transcripts; 8] = [
+    Transcripts::Claude,
+    Transcripts::Codex,
+    Transcripts::Pi,
+    Transcripts::Omp,
+    Transcripts::Qwen,
+    Transcripts::Copilot,
+    Transcripts::Gemini,
+    Transcripts::Antigravity,
+];
 
 impl Transcripts {
     /// The agent that writes this format (its id in `agent::all()`), for resuming a session found in it.
@@ -209,6 +217,7 @@ impl Transcripts {
             Transcripts::Qwen => "qwen",
             Transcripts::Copilot => "copilot",
             Transcripts::Gemini => "gemini",
+            Transcripts::Antigravity => "antigravity-cli",
         }
     }
 }
@@ -248,6 +257,7 @@ pub fn root(kind: Transcripts) -> Option<PathBuf> {
         Transcripts::Copilot => Some(env_dir("COPILOT_HOME").unwrap_or_else(|| files::home().join(".copilot")).join("session-state")),
         // `GEMINI_CLI_HOME` stands for the home folder (gemini-cli `utils/paths.ts`).
         Transcripts::Gemini => Some(env_dir("GEMINI_CLI_HOME").unwrap_or_else(files::home).join(".gemini/tmp")),
+        Transcripts::Antigravity => Some(env_dir("ANTIGRAVITY_HOME").unwrap_or_else(|| files::home().join(".gemini/antigravity-cli")).join("brain")),
     }
 }
 
@@ -261,6 +271,8 @@ fn layered(kind: Transcripts, root: &Path) -> Vec<PathBuf> {
         Transcripts::Copilot => children(root).into_iter().map(|d| d.join("events.jsonl")).filter(|p| p.is_file()).collect(),
         // A subagent's file sits in a folder of its parent's under chats/: left out.
         Transcripts::Gemini => children(root).iter().flat_map(|d| children(&d.join("chats"))).filter(jsonl).collect(),
+        // brain/<conversation-id>/.system_generated/logs/transcript.jsonl
+        Transcripts::Antigravity => children(root).into_iter().map(|d| d.join(".system_generated/logs/transcript.jsonl")).filter(|p| p.is_file()).collect(),
         _ => Vec::new(),
     }
 }
@@ -400,6 +412,10 @@ pub fn latest(kind: Transcripts, cwd: &str, since_ms: u64) -> Option<PathBuf> {
                 .collect();
             newest(files)
         }
+        Transcripts::Antigravity => {
+            let files = layered(kind, &root).into_iter().filter(fresh).collect();
+            newest(files)
+        }
         _ => {
             let here = canonical(cwd);
             let files = layered(kind, &root).into_iter().filter(|p| fresh(p) && header_cwd(kind, p).is_some_and(|c| canonical(&c) == here)).collect();
@@ -426,6 +442,8 @@ pub fn id_of(kind: Transcripts, path: &Path) -> Option<String> {
             let first: Value = serde_json::from_slice(lines_of(path)?.next()?).ok()?;
             first["sessionId"].as_str().filter(|id| !id.is_empty()).map(str::to_string)
         }
+        // brain/<conversation-id>/.system_generated/logs/transcript.jsonl
+        Transcripts::Antigravity => path.parent()?.parent()?.parent()?.file_name()?.to_str().map(str::to_string),
     }
 }
 
@@ -517,6 +535,7 @@ fn read_in(kind: Transcripts, path: &Path, detail: Detail, child: bool) -> Optio
         Transcripts::Qwen => read_qwen(path, detail)?,
         Transcripts::Copilot => read_copilot(path, detail)?,
         Transcripts::Gemini => read_gemini(path, detail)?,
+        Transcripts::Antigravity => read_antigravity(path, detail)?,
     };
     t.kind = kind;
     t.path = path.to_path_buf();
@@ -564,6 +583,15 @@ pub fn usage(kind: Transcripts, path: &Path) -> Option<Usage> {
         Transcripts::Gemini => lines.filter(|l| contains(l, b"\"tokens\"")).find_map(|l| {
             let v: Value = serde_json::from_slice(l).ok()?;
             (v["type"] == "gemini").then(|| Usage { context: v["tokens"]["input"].as_u64(), ..Usage::default() })
+        }),
+        Transcripts::Antigravity => lines.filter(|l| contains(l, b"\"PLANNER_RESPONSE\"")).find_map(|l| {
+            let v: Value = serde_json::from_slice(l).ok()?;
+            if v["type"] != "PLANNER_RESPONSE" {
+                return None;
+            }
+            let input = v["input_tokens"].as_u64().unwrap_or(0);
+            let cached = v["cache_read_tokens"].as_u64().unwrap_or(0);
+            (input + cached > 0).then(|| Usage { context: Some(input + cached), ..Usage::default() })
         }),
     }
 }
@@ -2283,6 +2311,80 @@ fn read_gemini(path: &Path, detail: Detail) -> Option<Transcript> {
     prompt.map(|_| t)
 }
 
+/// Strips Antigravity's `<USER_REQUEST>` / `<ADDITIONAL_METADATA>` wrappers from a user message.
+fn antigravity_user_text(raw: &str) -> String {
+    let text = if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        after.find("</USER_REQUEST>").map(|end| &after[..end]).unwrap_or(after)
+    } else if let Some(meta) = raw.find("<ADDITIONAL_METADATA>") {
+        &raw[..meta]
+    } else {
+        raw
+    };
+    text.trim().to_string()
+}
+
+fn read_antigravity(path: &Path, detail: Detail) -> Option<Transcript> {
+    let mut lines = lines_of(path)?;
+    let mut t = Transcript::default();
+    let mut prompt: Option<String> = None;
+    while let Some(line) = lines.next() {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { continue };
+        let at = v["created_at"].as_str().unwrap_or_default().to_string();
+        if !at.is_empty() {
+            if t.first.is_empty() {
+                t.first = at.clone();
+            }
+            t.last = at.clone();
+        }
+        match v["type"].as_str().unwrap_or_default() {
+            "USER_INPUT" => {
+                if v["source"].as_str() == Some("SYSTEM") {
+                    continue;
+                }
+                let text = antigravity_user_text(v["content"].as_str().unwrap_or_default());
+                if text.is_empty() {
+                    continue;
+                }
+                prompt.get_or_insert_with(|| text.clone());
+                t.opening.get_or_insert_with(|| text.clone());
+                if detail != Detail::Names {
+                    t.messages.push(message(Role::User, &text, &at));
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                if let Some(model) = v["model"].as_str().filter(|m| !m.is_empty()) {
+                    t.model = Some(model.to_string());
+                }
+                let input = v["input_tokens"].as_u64().unwrap_or(0);
+                let output = v["output_tokens"].as_u64().unwrap_or(0);
+                let cached = v["cache_read_tokens"].as_u64().unwrap_or(0);
+                t.usage.input += input;
+                t.usage.output += output;
+                t.usage.cache_read += cached;
+                if input + cached > 0 {
+                    t.usage.context = Some(input + cached);
+                }
+                if detail != Detail::Names {
+                    if let Some(text) = v["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                        t.messages.push(message(Role::Assistant, text, &at));
+                    }
+                    if detail == Detail::Tools {
+                        for call in v["tool_calls"].as_array().into_iter().flatten() {
+                            let name = call["name"].as_str().unwrap_or("tool");
+                            let summary = arg_line(&call["args"]);
+                            t.messages.push(tool_message(&at, "", name, summary, None, None));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    t.title = prompt.clone()?;
+    Some(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3056,5 +3158,57 @@ mod tests {
             assert_eq!(t.mode.as_deref(), Some("plan"));
             assert_eq!(t.cwd, "C:\\acme\\api");
         }
+    }
+
+    #[test]
+    fn antigravity_transcript_reads_messages_tokens_tools_and_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = Homes::set(&[("ANTIGRAVITY_HOME", dir.path())]);
+        let id = "43fd9d4d-98a5-43dc-851a-aad5416a064e";
+        let path = write(
+            dir.path(),
+            &format!("brain/{id}/.system_generated/logs/transcript.jsonl"),
+            &[
+                json!({
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "created_at": "2026-12-17T00:00:00Z",
+                    "content": "<USER_REQUEST>\nRefactor quota sync\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"
+                }),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-17T00:00:05Z",
+                    "model": "gemini-4-neon",
+                    "input_tokens": 1200,
+                    "output_tokens": 350,
+                    "cache_read_tokens": 800,
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/a.rs"}}]
+                }),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-17T00:00:10Z",
+                    "model": "gemini-4-neon",
+                    "input_tokens": 2000,
+                    "output_tokens": 400,
+                    "cache_read_tokens": 1500,
+                    "content": "Done refactoring."
+                }),
+            ],
+        );
+        let t = read_detail(Transcripts::Antigravity, &path, Detail::Tools).unwrap();
+        assert_eq!(t.id, id);
+        assert_eq!(t.title, "Refactor quota sync");
+        assert_eq!(t.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(t.usage.input, 3200);
+        assert_eq!(t.usage.output, 750);
+        assert_eq!(t.usage.cache_read, 2300);
+        assert_eq!(t.usage.context, Some(3500));
+        assert_eq!(usage(Transcripts::Antigravity, &path).unwrap().context, Some(3500));
+        assert_eq!(id_of(Transcripts::Antigravity, &path).as_deref(), Some(id));
+        assert_eq!(find(Transcripts::Antigravity, id, "").as_deref(), Some(path.as_path()));
+        assert_eq!(kind_of(&path), Some(Transcripts::Antigravity));
+        assert_eq!(all(Transcripts::Antigravity).len(), 1);
+        assert!(t.messages.iter().any(|m| m.tool.as_ref().is_some_and(|tool| tool.name == "read_file")));
+        assert!(t.messages.iter().any(|m| m.role == Role::Assistant && m.text == "Done refactoring."));
     }
 }

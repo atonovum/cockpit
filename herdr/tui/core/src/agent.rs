@@ -28,6 +28,8 @@ pub enum Transcripts {
     Copilot,
     /// `~/.gemini/tmp/<project>/chats/session-<time>-<session start>.jsonl`
     Gemini,
+    /// `~/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript.jsonl`
+    Antigravity,
 }
 
 /// Where an agent's plan is read whole while it asks to carry it out: the argument of the tool it asks through, the
@@ -996,7 +998,7 @@ const ROWS: &[Row] = &[
         add_dir: &["--add-dir", "{dir}"],
         system: NONE,
         models: &["gemini-"],
-        transcripts: Transcripts::None,
+        transcripts: Transcripts::Antigravity,
     },
     // Grok Build 1.0.77 (docs.x.ai reference and enterprise pages): `--rules` appends to its system prompt.
     Row {
@@ -1342,6 +1344,17 @@ const SCREENS: &[ScreenRow] = &[
         &[r"^\? for shortcuts(\s{2,}.*)?$", r"(?i)(^|\s{2,})\d{1,3}% context left$"],
         &[r"(?i)^[•◦]\s+Working\b.*\besc to interrupt\)?$"],
         &[r"(?i)\byou.ve hit your usage limit\b"],
+        &[],
+        &[COMPLETION_ROW],
+        &[DIALOG_HINT],
+        &[],
+    ),
+    // Antigravity CLI (`agy`): "? for shortcuts", "auto · Gemini 4 ... · high", "Thought for 12s".
+    (
+        "antigravity-cli",
+        &[r"^\? for shortcuts(\s{2,}.*)?$", r"(?i)^(auto|plan|manual|accept-edits)\s+·\s+"],
+        &[r"(?i)^[◦•○]\s+Thought for \d+"],
+        &[r"(?i)\b(quota|rate|usage) limit\b|\bRESOURCE_EXHAUSTED\b"],
         &[],
         &[COMPLETION_ROW],
         &[DIALOG_HINT],
@@ -2007,6 +2020,19 @@ const REPORTS: &[(&str, Reports)] = &[
             letter: "G",
             sources: &[("copilot-gh", "GitHub, through gh")],
             account: "GitHub Copilot {plan} plan",
+            signed_out: "",
+            account_in: "",
+            signed_out_in: "",
+        },
+    ),
+    // Antigravity CLI's own quota buckets saved by its status line (`~/.cache/over9k/usage/antigravity.json`).
+    (
+        "antigravity-cli",
+        Reports {
+            short: "Antigravity",
+            letter: "A",
+            sources: &[("antigravity-statusline", "Antigravity's status line")],
+            account: "{plan} plan",
             signed_out: "",
             account_in: "",
             signed_out_in: "",
