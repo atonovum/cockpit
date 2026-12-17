@@ -37,7 +37,7 @@
           "size": { "px": 42 },
           "resizable": false,
           "children": [
-            { "id": "tabs", "type": "block", "window_drag": true, "content": { "mod": "tabs" } },
+            { "id": "tabs", "type": "block", "window_drag": true, "content": { "mod": "tabs-ports" } },
             { "id": "bell", "type": "block", "size": { "px": 52 }, "window_drag": true, "content": { "mod": "cockpit", "props": { "app": "bell" } } }
           ]
         },
@@ -130,7 +130,9 @@
                         { "id": "project-files", "type": "block", "content": { "mod": "cockpit", "props": { "app": "files" } } },
                         { "id": "project-changes", "type": "block", "content": { "mod": "cockpit", "props": { "app": "changes" } } },
                         { "id": "search", "type": "block", "content": { "mod": "cockpit", "props": { "app": "search" } } },
-                        { "id": "web", "type": "block", "content": { "mod": "cockpit", "props": { "app": "web" } } }
+                        { "id": "web", "type": "block", "content": { "mod": "cockpit", "props": { "app": "web" } } },
+                        { "id": "ports", "type": "block", "content": { "mod": "ports" } },
+                        { "id": "swarm", "type": "block", "content": { "mod": "swarm" } }
                       ]
                     },
                     { "id": "activity", "type": "block", "size": { "px": 44 }, "content": { "mod": "cockpit", "props": { "app": "activity", "stack": "panel-body" } } }
