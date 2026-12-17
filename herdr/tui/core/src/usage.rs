@@ -27,6 +27,7 @@ use crate::{accounts, files, term, transcripts};
 
 pub const STATUSLINE: &str = "claude-statusline";
 pub const STREAM: &str = "claude-stream";
+pub const CLAUDE_OAUTH: &str = "claude-oauth";
 pub const ROLLOUT: &str = "codex-rollout";
 pub const CODEX_LIVE: &str = "codex-app-server";
 pub const COPILOT: &str = "copilot-gh";
@@ -441,6 +442,8 @@ pub struct Inputs {
     pub copilot: Option<Codex>,
     /// Antigravity's windows and plan, from its status line cache (`~/.cache/over9k/usage/antigravity.json`).
     pub antigravity: Option<Codex>,
+    /// Live Claude Code windows from OAuth usage API (local or connected remote machine) and over9k cache.
+    pub claude_live: Vec<Window>,
     /// What each `usage.commands` command printed.
     pub commanded: Vec<Window>,
     /// Claude Code's `oauthAccount`: null when its file is missing, `false` when it holds no account.
@@ -1001,6 +1004,142 @@ fn antigravity_now() -> Option<Codex> {
     reading
 }
 
+/// Parses `https://api.anthropic.com/api/oauth/usage` or `~/.cache/over9k/usage/claude.json` into Claude windows.
+pub fn from_claude_usage_json(v: &Value, default_at: u64, source: &'static str) -> Vec<Window> {
+    let as_of = ms_of(&v["at"]).unwrap_or(default_at);
+    let mut out = Vec::new();
+    for (key, label) in [
+        ("five_hour", "5h"),
+        ("seven_day", "7d"),
+        ("seven_day_opus", "7d opus"),
+        ("seven_day_sonnet", "7d sonnet"),
+    ] {
+        let Some(b) = v.get(key).filter(|b| b.is_object()) else { continue };
+        let pct = b["utilization"].as_f64().or_else(|| b["used_percentage"].as_f64());
+        let Some(percent) = pct else { continue };
+        let status = if percent >= 100.0 {
+            Some("rejected".to_string())
+        } else if percent >= WARN {
+            Some("allowed_warning".to_string())
+        } else {
+            None
+        };
+        out.push(Window {
+            agent: "claude".into(),
+            name: label.into(),
+            percent: Some(percent.clamp(0.0, 100.0)),
+            status,
+            resets_at: ms_of(&b["resets_at"]),
+            length: length_of(label),
+            as_of,
+            source,
+            account: None,
+        });
+    }
+    out
+}
+
+/// Fetches Claude Code rate limits via OAuth usage API (local credentials, falling back to connected Herdr remote
+/// machines) and `~/.cache/over9k/usage/claude.json`, cached for 3 minutes.
+fn claude_live_now(now: u64) -> Vec<Window> {
+    static LAST: Kept<Option<(u64, Vec<Window>)>> = OnceLock::new();
+    let mut last = lock(&LAST);
+    if let Some((at, windows)) = last.as_ref()
+        && now.saturating_sub(*at) < 3 * 60_000
+    {
+        return windows.clone();
+    }
+
+    let mut windows = Vec::new();
+    let over9k_path = files::home().join(".cache/over9k/usage/claude.json");
+    if let Some(v) = files::load(&over9k_path) {
+        windows.extend(from_claude_usage_json(&v, now, STATUSLINE));
+    }
+
+    let script = r#"
+import json, os, platform, subprocess, time, urllib.request
+
+def valid_token(obj):
+    o = (obj or {}).get("claudeAiOauth") or {}
+    tok = o.get("accessToken")
+    exp = o.get("expiresAt") or 0
+    if not tok:
+        return None
+    if isinstance(exp, (int, float)) and exp > 0 and exp < time.time() * 1000:
+        return None
+    return tok
+
+def query_oauth(tok):
+    req = urllib.request.Request(
+        "https://api.anthropic.com/api/oauth/usage",
+        headers={"Authorization": f"Bearer {tok}", "anthropic-beta": "oauth-2025-04-20", "User-Agent": "cockpit/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=6) as r:
+        return json.loads(r.read().decode())
+
+tok = None
+if platform.system() == "Darwin":
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"], capture_output=True, text=True, timeout=4)
+        if r.returncode == 0 and r.stdout.strip():
+            tok = valid_token(json.loads(r.stdout.strip()))
+    except Exception:
+        pass
+if not tok:
+    p = os.path.expanduser("~/.claude/.credentials.json")
+    if os.path.isfile(p):
+        try:
+            with open(p) as f:
+                tok = valid_token(json.load(f))
+        except Exception:
+            pass
+if tok:
+    try:
+        print(json.dumps(query_oauth(tok)))
+        raise SystemExit(0)
+    except Exception:
+        pass
+
+# Fallback: check connected Herdr remote machines for live OAuth token or cached limits
+try:
+    mres = subprocess.run(["hc", "machine", "ls", "--json"], capture_output=True, text=True, timeout=4)
+    machines = (json.loads(mres.stdout or "{}").get("machines") or []) if mres.returncode == 0 else []
+except Exception:
+    machines = []
+for m in machines:
+    if m.get("state") != "connected" or not m.get("name"):
+        continue
+    name = m["name"]
+    remote_py = (
+        "import json, os, time, urllib.request\n"
+        "p = os.path.expanduser('~/.claude/.credentials.json')\n"
+        "if os.path.isfile(p):\n"
+        "    o = (json.load(open(p)).get('claudeAiOauth') or {})\n"
+        "    tok, exp = o.get('accessToken'), o.get('expiresAt') or 0\n"
+        "    if tok and (not exp or exp > time.time()*1000):\n"
+        "        req = urllib.request.Request('https://api.anthropic.com/api/oauth/usage', headers={'Authorization': f'Bearer {tok}', 'anthropic-beta': 'oauth-2025-04-20'})\n"
+        "        print(urllib.request.urlopen(req, timeout=6).read().decode())\n"
+    )
+    try:
+        r = subprocess.run(["hc", "exec", "--on", name, "--", "python3", "-c", remote_py], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            json.loads(r.stdout.strip())
+            print(r.stdout.strip())
+            raise SystemExit(0)
+    except Exception:
+        pass
+"#;
+    if let Ok(out) = crate::run::output(std::process::Command::new("python3").args(["-c", script]), Duration::from_secs(14), COMMAND_CAP, &Default::default())
+        && out.status.success()
+        && let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)
+    {
+        windows.extend(from_claude_usage_json(&v, now, CLAUDE_OAUTH));
+    }
+
+    *last = Some((now, windows.clone()));
+    windows
+}
+
 /// What the sources say: the demo world's when one is set, else the files, each read again only when it changed.
 fn gather(now: u64) -> Inputs {
     if let Some(inputs) = demo(now) {
@@ -1010,6 +1149,7 @@ fn gather(now: u64) -> Inputs {
     let installed = installed(now);
     let copilot = if installed.iter().any(|a| a == "copilot") { copilot_now(now) } else { None };
     let antigravity = antigravity_now();
+    let claude_live = claude_live_now(now);
     let accounts = accounts::all();
     let default = accounts.iter().find(|a| a.default).map(|a| a.dir.clone()).unwrap_or_else(accounts::default_dir);
     Inputs {
@@ -1020,6 +1160,7 @@ fn gather(now: u64) -> Inputs {
         codex: codex_now(now),
         copilot,
         antigravity,
+        claude_live,
         commanded: commanded_now(now),
         claude_account: claude_account(&accounts::settings_file(&default)),
         accounts,
@@ -1214,6 +1355,7 @@ pub fn providers(inputs: &Inputs, now: u64) -> Vec<Provider> {
         readings.extend(from_statusline(file).into_iter().map(|w| Window { account: Some(dir.clone()), ..w }));
     }
     readings.extend(inputs.stream.iter().cloned().map(|w| Window { account: w.account.clone().or(Some(hub.clone())), ..w }));
+    readings.extend(inputs.claude_live.iter().cloned().map(|w| Window { account: w.account.clone().or(Some(home.clone())), ..w }));
     // One account: its readings are one agent's, wherever they were written.
     for w in readings.iter_mut().filter(|_| several.is_empty()) {
         w.account = None;
@@ -3863,5 +4005,21 @@ mod tests {
         let found = rollouts_in(dir.path(), now_ms);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, file);
+    }
+
+    #[test]
+    fn claude_oauth_usage_json_parses_five_hour_and_seven_day() {
+        let reset_iso = chrono::DateTime::from_timestamp(((NOW / 1000) + 3600) as i64, 0).unwrap().to_rfc3339();
+        let v = json!({
+            "five_hour": {"utilization": 28.0, "resets_at": reset_iso},
+            "seven_day": {"utilization": 64.5, "resets_at": reset_iso}
+        });
+        let windows = from_claude_usage_json(&v, NOW, CLAUDE_OAUTH);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].name, "5h");
+        assert_eq!(windows[0].percent, Some(28.0));
+        assert_eq!(windows[0].source, CLAUDE_OAUTH);
+        assert_eq!(windows[1].name, "7d");
+        assert_eq!(windows[1].percent, Some(64.5));
     }
 }

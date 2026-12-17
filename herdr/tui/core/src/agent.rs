@@ -1993,7 +1993,11 @@ const REPORTS: &[(&str, Reports)] = &[
         Reports {
             short: "Claude",
             letter: "C",
-            sources: &[("claude-statusline", "Claude Code's status line"), ("claude-stream", "a session cockpit drives")],
+            sources: &[
+                ("claude-statusline", "Claude Code's status line"),
+                ("claude-stream", "a session cockpit drives"),
+                ("claude-oauth", "Claude OAuth usage API"),
+            ],
             account: "This machine's Claude Code: {account}",
             signed_out: "This machine's Claude Code is not signed in to a Claude account",
             account_in: "Claude Code in {folder}: {account}",
