@@ -75,17 +75,24 @@ export async function openCode(file, { terminal, line, col, temporary = false } 
     return;
   }
   const tab = beside?.tab ?? here;
-  // One editor per tab: an open one takes the file in a tab of its own.
-  const open = tab ? (shared(SHOWN) ?? {})[tab] : null;
-  if (open && all.some((p) => p.pane === open)) return setShared(CODE_NEXT, { ...spec, tab });
-  const args = { direction: "right", ...(beside ? { pane: beside.pane } : {}), mod: MOD, props: { app: "code", file, line, col, terminal: terminal ?? beside?.terminal, tab } };
-  // Through herdr-app, which answers with the new pane: run() gives nothing back.
+  const space = beside?.space ?? focused()?.space ?? all.find((p) => p.tab === here)?.space ?? null;
+  // One editor tab per space: an open one takes the file in an inner tab and focuses it.
+  const open = space ? (shared(SHOWN) ?? {})[space] : null;
+  const openPane = typeof open === "string" ? open : open?.pane;
+  const openTab = typeof open === "string" ? null : open?.tab;
+  if (openPane && all.some((p) => p.pane === openPane)) {
+    setShared(CODE_NEXT, { ...spec, space, tab });
+    if (openTab) run("tab.select", { id: openTab });
+    return;
+  }
+  const args = { ...(space ? { space } : {}), name: nameOf(file), mod: MOD, props: { app: "code", file, line, col, terminal: terminal ?? beside?.terminal, tab, space } };
+  // Through herdr-app, which answers with the new tab/pane: run() gives nothing back.
   const windows = win()?.platform === "windows";
-  const split = ["do", "pane.split", JSON.stringify(args)];
+  const split = ["do", "tab.new", JSON.stringify(args)];
   const r = await (windows ? hub.cockpit(["app", ...split]) : exec("env", [`HERDR_APP_HOME=${appHome()}`, `${home()}/.local/bin/herdr-app`, ...split])).catch(() => null);
-  const made = r?.code === 0 ? JSON.parse(r.stdout || "{}").pane : null;
-  if (!made) run("pane.split", args);
-  else if (tab) setShared(SHOWN, { ...(shared(SHOWN) ?? {}), [tab]: made });
+  const made = r?.code === 0 ? JSON.parse(r.stdout || "{}") : null;
+  if (!made?.pane) run("tab.new", args);
+  else if (space) setShared(SHOWN, { ...(shared(SHOWN) ?? {}), [space]: { pane: made.pane, tab: made.tab } });
 }
 
 /** Opens a file in the person's own editor, at a line when it takes one. */
@@ -113,9 +120,10 @@ export default class Code {
     const given = p ?? props() ?? {};
     this.terminal = given.terminal ?? null;
     this.tab = given.tab ?? null;
+    this.space = given.space ?? null;
     // The side panel's copy follows whichever file was opened last, and keeps the others open as tabs.
     this.panel = given.panel === true;
-    this.key = this.panel ? "panel" : `pane:${this.tab ?? "none"}`;
+    this.key = this.panel ? "panel" : `space:${this.space ?? this.tab ?? "none"}`;
     this.shownAt = this.panel ? null : `${shared(CODE_NEXT)?.at}|${shared(CODE_NEXT)?.file}`;
     this.docs = new Map();
     this.tabs = (shared(TABS)?.[this.key] ?? []).filter((t) => t?.file).map((t) => ({ file: filePath(t.file), temporary: Boolean(t.temporary) }));
@@ -714,7 +722,7 @@ export default class Code {
   follow() {
     const spec = this.panel ? shared(CODE_PANEL) : shared(CODE_NEXT);
     const seen = `${spec?.at}|${spec?.file}`;
-    if (!spec?.file || seen === this.shownAt || (!this.panel && spec.tab !== this.tab)) return;
+    if (!spec?.file || seen === this.shownAt || (!this.panel && (spec.space ? spec.space !== this.space : spec.tab !== this.tab))) return;
     this.shownAt = seen;
     if (spec.terminal) this.terminal = spec.terminal;
     this.add({ file: spec.file, line: spec.line, col: spec.col, temporary: spec.temporary });
