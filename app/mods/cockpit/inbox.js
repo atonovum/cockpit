@@ -6,7 +6,7 @@
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState } from "gpui-base";
-import { settings, shared } from "herdr";
+import { settings, shared, run, spaces } from "herdr";
 import * as hub from "./hub.js";
 import { take, holds, MOVE_FIRST } from "./person.js";
 import { sharing } from "./feed.js";
@@ -1086,21 +1086,30 @@ export default class Inbox {
       .child(div().w(36).flex_none().text_right().text_size(TEXT.xs).text_color(k.mutedFg).child(c.age ?? ""));
   }
 
+  openInHerdrBrowser(url, title) {
+    const local = spaces().find((s) => !s.machine);
+    const argv = ["sh", "-lc", 'PATH="$HOME/.local/bin:$PATH" exec terminal-browser open "$1"', "_", url];
+    if (local) run("tab.new", { space: local.id, name: title || "Browser", argv });
+    else run("space.new", { tab: title || "Browser", argv });
+  }
+
   /** A PR's or ticket's reference as a link: a click opens it in the browser. */
   refLink(row, text, k, { color } = {}) {
     const url = row.item?.url ?? (row.kind === "ticket" ? (this.model?.tickets ?? []).find((t) => t.id === row.key)?.url : null);
     const el = Mono(text, { size: TEXT.sm, color: color ?? k.mutedFg });
     if (!url) return el;
+    const inHerdr = row.kind === "ticket";
     return div()
       .id(`ref-${row.path}`)
       .flex_none()
       .cursor_pointer()
       .hover((s) => s.underline().text_color(k.foreground))
-      .tooltip(`Open ${url}`)
+      .tooltip(inHerdr ? `Open in Herdr browser: ${url}` : `Open ${url}`)
       .on_click((_e, cx) => {
         cx.stop_propagation();
         this.select(row);
-        cx.spawn(async (cx) => this.call(cx, { fn: "open_url", args: [url] }, { quiet: true }));
+        if (inHerdr) this.openInHerdrBrowser(url, text);
+        else cx.spawn(async (cx) => this.call(cx, { fn: "open_url", args: [url] }, { quiet: true }));
       })
       .child(el);
   }
