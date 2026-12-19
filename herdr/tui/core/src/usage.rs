@@ -940,12 +940,18 @@ fn demo(now: u64) -> Option<Inputs> {
 
 /// Antigravity's quota from `~/.cache/over9k/usage/antigravity.json` (written by agy-statusline.sh).
 pub fn antigravity_reading(path: &Path) -> Option<Codex> {
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    antigravity_reading_at(path, now_ms)
+}
+
+pub fn antigravity_reading_at(path: &Path, now_ms: u64) -> Option<Codex> {
     let data = std::fs::read(path).ok()?;
     let v: Value = serde_json::from_slice(&data).ok()?;
     let quota = v["quota"].as_object()?;
     let as_of = ms_of(&v["at"]).or_else(|| {
         std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64)
     })?;
+    let check_now = now_ms.max(as_of);
     let specs: &[(&str, &str, u64)] = &[
         ("gemini-5h", "5h", 5 * HOUR),
         ("gemini-weekly", "7d", 7 * DAY),
@@ -955,18 +961,28 @@ pub fn antigravity_reading(path: &Path) -> Option<Codex> {
     let mut windows = Vec::new();
     for (key, name, length) in specs {
         let Some(bucket) = quota.get(*key).and_then(Value::as_object) else { continue };
+        if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
         let Some(rem) = bucket.get("remaining_fraction").and_then(Value::as_f64) else { continue };
-        let pct = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
-        let resets_at = bucket
+        let raw_resets_at = bucket
             .get("reset_time")
             .and_then(ms_of)
-            .or_else(|| bucket.get("reset_in_seconds").and_then(Value::as_u64).map(|s| as_of + s * 1000));
-        let status = if rem <= 0.0 {
-            Some("rejected".to_string())
-        } else if pct >= WARN {
-            Some("allowed_warning".to_string())
+            .or_else(|| bucket.get("reset_in_seconds").and_then(Value::as_u64).filter(|s| *s > 0).map(|s| as_of + s * 1000));
+        let reset_passed = raw_resets_at.is_some_and(|r| r <= check_now)
+            || (raw_resets_at.is_none() && bucket.get("reset_in_seconds").and_then(Value::as_u64) == Some(0));
+        let (pct, resets_at, status) = if reset_passed {
+            (0.0, None, Some("allowed".to_string()))
         } else {
-            Some("allowed".to_string())
+            let pct = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
+            let status = if rem <= 0.0 {
+                Some("rejected".to_string())
+            } else if pct >= WARN {
+                Some("allowed_warning".to_string())
+            } else {
+                Some("allowed".to_string())
+            };
+            (pct, raw_resets_at, status)
         };
         windows.push(Window {
             agent: agent_of(ANTIGRAVITY),
@@ -3961,7 +3977,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let reading = antigravity_reading(&file).unwrap();
+        let reading = antigravity_reading_at(&file, NOW).unwrap();
         assert_eq!(reading.plan.as_deref(), Some("Google AI Pro"));
         assert_eq!(reading.windows.len(), 3);
         let inputs = Inputs { antigravity: Some(reading), installed: vec!["antigravity-cli".into()], ..Inputs::default() };
@@ -3973,6 +3989,30 @@ mod tests {
         assert_eq!(five.source, ANTIGRAVITY);
         let tp = agy.windows.iter().find(|w| w.name == "5h 3p").unwrap();
         assert_eq!(tp.status.as_deref(), Some("rejected"));
+
+        // Expired reset_time resets usage to 0% instead of being dropped; disabled buckets are skipped.
+        let past_iso = chrono::DateTime::from_timestamp((now_sec - 600) as i64, 0).unwrap().to_rfc3339();
+        std::fs::write(
+            &file,
+            json!({
+                "at": now_sec,
+                "plan": "Google AI Pro",
+                "quota": {
+                    "gemini-5h": {"remaining_fraction": 0.89, "reset_time": past_iso, "reset_in_seconds": 0},
+                    "gemini-weekly": {"remaining_fraction": 0.51, "reset_time": reset_iso, "reset_in_seconds": 3600},
+                    "3p-5h": {"remaining_fraction": 1.0, "disabled": true}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let reset_reading = antigravity_reading_at(&file, NOW).unwrap();
+        let reset_inputs = Inputs { antigravity: Some(reset_reading), installed: vec!["antigravity-cli".into()], ..Inputs::default() };
+        let reset_agy = providers(&reset_inputs, NOW).into_iter().find(|p| p.agent == "antigravity-cli").unwrap();
+        assert_eq!(reset_agy.windows.len(), 2, "disabled 3p-5h skipped, expired gemini-5h kept as 0%");
+        let reset_five = reset_agy.windows.iter().find(|w| w.name == "5h").unwrap();
+        assert_eq!(reset_five.percent, Some(0.0));
+        assert_eq!(reset_five.resets_at, None);
     }
 
     #[test]
