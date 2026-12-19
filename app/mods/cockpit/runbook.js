@@ -93,6 +93,7 @@ export default class Runbook {
     this.global = false;
     this.editing = null; // { key, column }
     this.adding = null; // { slug, after, at }
+    this.creating = null; // { at }
     this.confirm = null; // { title, description, label, destructive, run }
     this.palette = null; // { at }
     this.notesOpen = true;
@@ -112,6 +113,11 @@ export default class Runbook {
     this.fields = ["What the step does", "Where: a repo, prod, repo#123 for a PR", "The command, if any"].map((placeholder, i) => {
       const state = InputState.new({ placeholder });
       state.on("submit", (_e, cx) => (i < 2 ? (this.adding && (this.adding.at = i + 1), this.fields[i + 1].focus(), cx.notify()) : this.commitAdd(cx)));
+      return state;
+    });
+    this.newBookFields = ["Title (e.g. market-bot#114 · Deploy)", "Slug (optional, e.g. market-bot-114)"].map((placeholder, i) => {
+      const state = InputState.new({ placeholder });
+      state.on("submit", (_e, cx) => (i === 0 ? (this.creating && (this.creating.at = 1), this.newBookFields[1].focus(), cx.notify()) : this.commitCreate(cx)));
       return state;
     });
     this.search = InputState.new({ placeholder: "Filter steps…" });
@@ -543,9 +549,37 @@ export default class Runbook {
     cx.notify();
   }
 
+  startCreate(cx) {
+    this.adding = null;
+    this.creating = { at: 0 };
+    this.newBookFields.forEach((f) => f.set_value(""));
+    this.newBookFields[0].focus();
+    cx.notify();
+  }
+
+  commitCreate(cx) {
+    if (!this.creating) return;
+    const [title, slug] = this.newBookFields.map((f) => f.value());
+    if (!title.trim()) {
+      this.toasts.push(cx, "A runbook needs a title");
+      this.newBookFields[0].focus();
+      return;
+    }
+    this.creating = null;
+    this.handle.focus();
+    cx.spawn(async (cx) => {
+      const note = await this.viewAct(cx, "create", [title, slug], true);
+      const createdSlug = typeof note === "string" && note.startsWith("created ") ? note.slice("created ".length).trim() : null;
+      if (createdSlug) this.slug = createdSlug;
+      cx.notify();
+    });
+    cx.notify();
+  }
+
   cancel(cx) {
     this.editing = null;
     this.adding = null;
+    this.creating = null;
     this.handle.focus();
     cx.notify();
   }
@@ -1027,6 +1061,30 @@ export default class Runbook {
     this.sel = step.key;
     this.handle.focus();
     cx.notify();
+  }
+
+  newBookForm(k) {
+    const c = this.creating;
+    const label = (text) => div().w(64).flex_none().text_size(TEXT.sm).font_medium().text_color(k.mutedFg).child(text);
+    return v_flex()
+      .mx(24)
+      .my(12)
+      .p(12)
+      .gap(8)
+      .rounded(RADIUS.lg)
+      .border_1()
+      .border_color(k.ring)
+      .bg(k.popover)
+      .flex_none()
+      .child(div().text_size(TEXT.sm).font_medium().child("New runbook"))
+      .children(["Title", "Slug"].map((name, i) => h_flex().gap(8).items_center().child(label(name)).child(TextField(this.newBookFields[i], { active: c.at === i }))))
+      .child(
+        h_flex()
+          .gap(8)
+          .justify_end()
+          .child(Button("new-book-cancel", { label: "Cancel", variant: "outline", size: "sm", kbd: "esc", onClick: (_e, cx) => this.cancel(cx) }))
+          .child(Button("new-book-save", { label: "Create runbook", icon: "plus", size: "sm", kbd: "⏎", onClick: (_e, cx) => this.commitCreate(cx) })),
+      );
   }
 
   addForm(k) {
@@ -1556,14 +1614,25 @@ export default class Runbook {
           Button("runbook-undo", { icon: "undo", variant: "ghost", size: "icon", tooltip: "Undo  u", disabled: !m?.can_undo, onClick: (_e, cx) => cx.spawn(async (cx) => this.viewAct(cx, "undo", [])) }),
           Button("runbook-commands", { icon: "command", variant: "ghost", size: "icon", tooltip: "Commands  ctrl+p", onClick: (_e, cx) => this.openPalette(cx) }),
           Button("runbook-details", { icon: "panel-right", variant: "ghost", size: "icon", tooltip: "Step details", onClick: (_e, cx) => ((this.showDetails = !this.showDetails), cx.notify()) }),
+          Button("runbook-new", { label: "New runbook", icon: "plus", variant: "outline", size: "sm", onClick: (_e, cx) => this.startCreate(cx) }),
           Button("runbook-add", { label: "Add step", icon: "plus", size: "sm", kbd: "a", disabled: !book, onClick: (_e, cx) => this.startAdd(cx) }),
         ],
       }),
     );
     if (!m) return this.overlays(root.child(this.loading(k)), k, cx);
+    if (this.creating) root = root.child(this.newBookForm(k));
     if (!book) {
       return this.overlays(
-        root.child(Empty({ icon: "book", title: "No runbook yet", description: "Ask your agent for a runbook on the ticket you are on: its deploy steps, PRs and commands land here." })),
+        this.creating
+          ? root.child(div().flex_1())
+          : root.child(
+              Empty({
+                icon: "book",
+                title: "No runbook yet",
+                description: "Create one here or ask your agent for a runbook on the ticket you are on: its deploy steps, PRs and commands land here.",
+                action: Button("empty-new-book", { label: "New runbook", icon: "plus", size: "sm", onClick: (_e, cx) => this.startCreate(cx) }),
+              }),
+            ),
         k,
         cx,
       );

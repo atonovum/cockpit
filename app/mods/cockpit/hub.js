@@ -90,7 +90,7 @@ const APPS = new Set(["inbox", "todo", "runbook", "meetings", "mail", "monitor",
 /** The actions a remote desk runs on the runner with `cockpit hub act <app>`, the hub's TCP gate untouched. */
 const RUNNER_ACTS = {
   review: new Set(["send", "walkthrough", "stop_walkthrough"]),
-  runbook: new Set(["done", "set", "add", "undo", "run_step"]),
+  runbook: new Set(["done", "set", "add", "create", "undo", "run_step"]),
 };
 /** The app behind a pinned space's name, as `cockpit focus space:<name>` gives it. */
 const SPACES = { inbox: "inbox", runbook: "runbook", "to-do": "todo", todo: "todo", meetings: "meetings", monitor: "monitor", routines: "routines", mail: "mail" };

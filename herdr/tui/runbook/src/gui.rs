@@ -220,7 +220,7 @@ pub fn act(action: &str, args: &[Value]) -> Option<Result<String, String>> {
 }
 
 /// The view's actions, every one an edit of a runbook file.
-const EDITS: [&str; 4] = ["done", "set", "add", "undo"];
+const EDITS: [&str; 5] = ["done", "set", "add", "create", "undo"];
 
 pub fn act_in(dir: &Path, handoffs: &Path, action: &str, args: &[Value], today: &str) -> Option<Result<String, String>> {
     let s = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -228,6 +228,7 @@ pub fn act_in(dir: &Path, handoffs: &Path, action: &str, args: &[Value], today: 
         "done" => done(dir, handoffs, args.first(), today),
         "set" => set(dir, &s(0), &s(1), &s(2), &s(3)),
         "add" => add(dir, &s(0), args.get(1).and_then(Value::as_str), &s(2), &s(3), &s(4)),
+        "create" => create(dir, &s(0), &s(1), today),
         "undo" => undo(),
         _ => return None,
     })
@@ -286,6 +287,41 @@ fn add(dir: &Path, slug: &str, after: Option<&str>, step: &str, where_: &str, co
     table::write(&book.path, &text).map_err(|e| e.to_string())?;
     remember(vec![(book.path, before, text)]);
     Ok(format!("{} step {n} added", slug.to_uppercase()))
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() { "runbook".to_string() } else { trimmed }
+}
+
+fn create(dir: &Path, title: &str, raw_slug: &str, today: &str) -> Result<String, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("a runbook needs a title".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let base = sanitize_slug(if raw_slug.trim().is_empty() { title } else { raw_slug });
+    let mut slug = base.clone();
+    let mut n = 2usize;
+    while dir.join(format!("{slug}.md")).exists() {
+        slug = format!("{base}-{n}");
+        n += 1;
+    }
+    let path = dir.join(format!("{slug}.md"));
+    let body = format!("# {title}\nupdated: {today}\n\n| # | Step | Where | Status | Command |\n|---|---|---|---|---|\n");
+    table::write(&path, &body).map_err(|e| e.to_string())?;
+    Ok(format!("created {slug}"))
 }
 
 fn undo() -> Result<String, String> {
