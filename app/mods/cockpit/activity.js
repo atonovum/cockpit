@@ -18,7 +18,6 @@ const ITEMS = [
   { name: "review", icon: "message-square", label: "Review", action: "cockpit.panel:review" },
   { name: "runbook", icon: "book", label: "Runbook", action: "cockpit.panel:runbook" },
   { name: "files", icon: "folder", label: "Files", action: "cockpit.panel:files" },
-  { name: "changes", icon: "git-commit", label: "Git", action: "cockpit.panel:changes" },
   { name: "search", icon: "search", label: "Search", action: "cockpit.panel:search" },
   { name: BROWSER, icon: "globe", label: "The browser beside the agent" },
   { name: WEB, icon: "globe", label: "The browser" },
