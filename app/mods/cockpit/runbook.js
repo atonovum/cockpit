@@ -738,7 +738,7 @@ export default class Runbook {
       cx.notify();
       return true;
     }
-    if (this.editing || this.adding) {
+    if (this.editing || this.adding || this.creating) {
       if (k === "escape") this.cancel(cx);
       return k === "escape";
     }
@@ -1542,7 +1542,7 @@ export default class Runbook {
       .on_mouse_down("left", () => {
         // A click in the view makes the row the person's, whatever a command pointed at.
         this.pointed = false;
-        if (!this.editing && !this.adding && !this.filtering && !this.palette) this.handle.focus();
+        if (!this.editing && !this.adding && !this.creating && !this.filtering && !this.palette) this.handle.focus();
       })
       .on_key_down((e, cx) => {
         if (this.key(e, cx)) cx.stop_propagation();
