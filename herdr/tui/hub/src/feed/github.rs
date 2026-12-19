@@ -68,9 +68,16 @@ fn review_search(after: Option<&str>, page: usize) -> String {
 
 /// The inbox's searches, each with its field name. My own PRs list their checks, which give both the failing names and
 /// the CI runs.
-fn searches(org: &str, merged_since: &str, review_page: usize) -> [(&'static str, String); 4] {
+fn searches(org: &str, merged_since: &str, review_page: usize) -> [(&'static str, String); 5] {
     let org: String = org.chars().filter(|c| c.is_ascii_alphanumeric() || "_.-".contains(*c)).collect();
     let scope = if org.is_empty() { String::new() } else { format!(" org:{org}") };
+    let issues = if org.is_empty() {
+        r#"viewer { repositories(first: 25, affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER], isArchived: false, orderBy: {field: PUSHED_AT, direction: DESC}) { nodes { name nameWithOwner issues(states: OPEN, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number title url body updatedAt state author { login } assignees(first: 5) { nodes { login name } } labels(first: 10) { nodes { name color } } } } } } }"#.to_string()
+    } else {
+        format!(
+            r#"search(query: "is:issue is:open archived:false org:{org} sort:updated-desc", type: ISSUE, first: 50) {{ nodes {{ ... on Issue {{ number title url body updatedAt state repository {{ name nameWithOwner }} author {{ login }} assignees(first: 5) {{ nodes {{ login name }} }} labels(first: 10) {{ nodes {{ name color }} }} }} }} }}"#
+        )
+    };
     [
         ("review", review_search(None, review_page)),
         ("direct", r#"search(query: "is:pr is:open archived:false user-review-requested:@me sort:updated-desc", type: ISSUE, first: 50) { nodes { ... on PullRequest { url } } }"#.to_string()),
@@ -90,6 +97,7 @@ fn searches(org: &str, merged_since: &str, review_page: usize) -> [(&'static str
     nodes {{ ... on PullRequest {{ number url headRefName headRefOid createdAt mergedAt repository {{ name nameWithOwner }} mergeCommit {{ oid }} }} }} }}"#
             ),
         ),
+        ("issues", issues),
     ]
 }
 
@@ -109,6 +117,7 @@ pub struct Github {
     pub bots: Vec<Value>,
     pub mine: Vec<Value>,
     pub merged: Vec<Value>,
+    pub issues: Vec<Value>,
     pub mine_nodes: Vec<Value>,
 }
 
@@ -234,6 +243,56 @@ fn to_pr(node: &Value, direct: &[&str]) -> Value {
     pr
 }
 
+fn to_issue(node: &Value, repo_name: &str, repo_slug: &str) -> Value {
+    let number = node["number"].as_u64().unwrap_or(0);
+    let assignees: Vec<Value> = list(&node["assignees"]["nodes"])
+        .iter()
+        .filter_map(|a| a["login"].as_str().map(|l| json!({"login": l, "name": or(&a["name"], json!(l))})))
+        .collect();
+    let labels: Vec<Value> = list(&node["labels"]["nodes"])
+        .iter()
+        .filter_map(|l| l["name"].as_str().map(|n| json!({"name": n, "color": l["color"]})))
+        .collect();
+    json!({
+        "id": format!("{repo_slug}#{number}"),
+        "number": number,
+        "repo": repo_slug,
+        "repoName": repo_name,
+        "project": repo_slug,
+        "title": or(&node["title"], json!("")),
+        "url": or(&node["url"], json!("")),
+        "body": or(&node["body"], json!("")),
+        "author": or(&node["author"]["login"], json!("")),
+        "updatedAt": or(&node["updatedAt"], json!("")),
+        "status": "Open",
+        "statusType": "unstarted",
+        "assignees": assignees,
+        "labels": labels,
+        "source": "github",
+    })
+}
+
+fn parse_issues(issues: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    for repo in list(&issues["repositories"]["nodes"]) {
+        let repo_name = repo["name"].as_str().unwrap_or("?");
+        let repo_slug = repo["nameWithOwner"].as_str().unwrap_or(repo_name);
+        for node in list(&repo["issues"]["nodes"]) {
+            if node["number"].is_u64() {
+                out.push(to_issue(node, repo_name, repo_slug));
+            }
+        }
+    }
+    for node in list(&issues["nodes"]) {
+        if node["number"].is_u64() {
+            let repo_name = node["repository"]["name"].as_str().unwrap_or("?");
+            let repo_slug = node["repository"]["nameWithOwner"].as_str().unwrap_or(repo_name);
+            out.push(to_issue(node, repo_name, repo_slug));
+        }
+    }
+    out
+}
+
 pub fn parse(data: &Value) -> Github {
     let direct: Vec<&str> = list(&data["direct"]["nodes"]).iter().filter_map(|n| n["url"].as_str()).collect();
     let prs: Vec<&Value> = list(&data["review"]["nodes"]).iter().filter(|n| is_pr(n)).collect();
@@ -267,6 +326,7 @@ pub fn parse(data: &Value) -> Github {
                 pr
             })
             .collect(),
+        issues: parse_issues(&data["issues"]),
         mine_nodes,
     }
 }
@@ -402,8 +462,8 @@ mod tests {
         };
         let data = gather("acme", "2026-11-13", &ask).unwrap();
         let asked = asked.into_inner().unwrap();
-        assert_eq!(asked.len(), 6, "the one query, its four searches, then the next page of review requests: {asked:?}");
-        assert!(asked[1..5].iter().all(|q| q.matches(": search(").count() == 1));
+        assert_eq!(asked.len(), 7, "the one query, its five searches, then the next page of review requests: {asked:?}");
+        assert!(asked[1..6].iter().all(|q| q.matches(": search(").count() == 1));
         assert!(asked[1..].iter().filter(|q| q.contains("review:")).all(|q| q.contains("first: 25")));
         assert_eq!(parse(&data).mine.len(), 2);
         assert_eq!(list(&data["review"]["nodes"]).len(), 2 * list(&answer()["data"]["review"]["nodes"]).len());
@@ -417,7 +477,43 @@ mod tests {
             Ok(data)
         })
         .unwrap();
-        assert_eq!(again.into_inner().unwrap(), 4);
+        assert_eq!(again.into_inner().unwrap(), 5);
         SPLIT.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn open_github_issues_parse_into_repo_grouped_tickets() {
+        let mut data = answer()["data"].clone();
+        data["issues"] = json!({
+            "repositories": {
+                "nodes": [
+                    {
+                        "name": "market-bot",
+                        "nameWithOwner": "atonovum/market-bot",
+                        "issues": {
+                            "nodes": [
+                                {
+                                    "number": 114,
+                                    "title": "Add iCal feed",
+                                    "url": "https://github.com/atonovum/market-bot/issues/114",
+                                    "body": "Body text",
+                                    "updatedAt": "2026-12-16T00:00:00Z",
+                                    "state": "OPEN",
+                                    "author": {"login": "atonovum"},
+                                    "assignees": {"nodes": []},
+                                    "labels": {"nodes": [{"name": "enhancement", "color": "a2eeef"}]}
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        });
+        let github = parse(&data);
+        assert_eq!(github.issues.len(), 1);
+        assert_eq!(github.issues[0]["id"], "atonovum/market-bot#114");
+        assert_eq!(github.issues[0]["repo"], "atonovum/market-bot");
+        assert_eq!(github.issues[0]["project"], "atonovum/market-bot");
+        assert_eq!(github.issues[0]["source"], "github");
     }
 }

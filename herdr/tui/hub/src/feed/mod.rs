@@ -255,7 +255,8 @@ impl Feed {
                     if plan.github_ci {
                         runs = Some(Ok(github_ci::runs(&data.mine_nodes, &prev_ci, &image_job, &mut |slug, job| github::failed_step(&token, slug, job))));
                     }
-                    part = Some(InboxPart { github: Some(merge::github_fields(&data)), bots: data.bots.clone(), ..InboxPart::default() });
+                    let gh_tickets = (plan.tickets_server.is_none() && plan.linear.is_none()).then(|| data.issues.clone());
+                    part = Some(InboxPart { github: Some(merge::github_fields(&data)), bots: data.bots.clone(), tickets: gh_tickets, ..InboxPart::default() });
                 }
                 Err(_) => {
                     if plan.github_ci {

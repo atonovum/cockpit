@@ -35,13 +35,40 @@ function bySort(model) {
   const allPrs = flat.filter((r) => r.kind === "pr");
   const childPrKeys = new Set(allPrs.flatMap((r) => (r.children ?? []).filter((c) => c.kind === "pr").map((c) => c.key)));
   const prs = allPrs.filter((r) => !childPrKeys.has(r.key));
-  const tickets = flat.filter((r) => r.kind === "ticket").map((t) => ({ ...t, children: (t.children ?? []).filter((c) => c.kind !== "pr" && c.kind !== "ticket") }));
+  const rawTickets = flat.filter((r) => r.kind === "ticket").map((t) => ({ ...t, children: (t.children ?? []).filter((c) => c.kind !== "pr" && c.kind !== "ticket") }));
+  const ticketMap = new Map((model.tickets ?? []).map((t) => [t.id, t]));
+  const hasRepo = rawTickets.some((r) => ticketMap.get(r.key)?.repo);
+  const hasNonRepo = rawTickets.some((r) => !ticketMap.get(r.key)?.repo);
+  let tickets = rawTickets;
+  if (hasRepo) {
+    const byRepo = new Map();
+    for (const r of rawTickets) {
+      const repo = ticketMap.get(r.key)?.repo ?? "Other";
+      if (!byRepo.has(repo)) byRepo.set(repo, []);
+      byRepo.get(repo).push(r);
+    }
+    tickets = [...byRepo.entries()].map(([repo, kids]) => ({
+      key: `repo:${repo}`,
+      path: `s:tickets:repo:${repo}`,
+      kind: "plain",
+      name: repo,
+      title: repo,
+      expand: true,
+      children: kids,
+      acts: [],
+      text: [{ text: repo, style: { bold: true } }, { text: `  ${kids.length}`, style: { fg: "dim" } }],
+    }));
+  }
   const trees = flat.filter((r) => r.kind === "worktree");
   const review = keep("review");
   const out = [keep("today"), keep("alerts")].filter(Boolean);
   if (review) out.push({ ...review, title: "Reviews", name: "Reviews" });
   if (prs.length) out.push(section("prs", "Your PRs", "git-pull-request", prs));
-  if (tickets.length) out.push(section("tickets", "Tickets", "ticket", tickets));
+  if (tickets.length) {
+    const title = hasRepo && !hasNonRepo ? "Issues" : "Tickets";
+    const icon = hasRepo && !hasNonRepo ? "circle-dot" : "ticket";
+    out.push(section("tickets", title, icon, tickets));
+  }
   if (trees.length) out.push(section("cleanup", "To clean up", "folder-git", trees));
   return { ...model, sections: out };
 }
@@ -1084,15 +1111,18 @@ export default class Inbox {
     const statusText = status.join(" ");
     const lead = c.lead[0];
     const t = (this.model?.tickets ?? []).find((x) => x.id === row.key);
+    const isGh = t?.source === "github";
+    const refLabel = isGh && t?.number ? `#${t.number}` : id;
     return h_flex()
       .flex_1()
       .min_w(0)
       .gap(10)
       .items_center()
-      .child(Icon(lead?.icon ?? "circle", { size: 15, color: this.tone(lead?.tone, k) ?? k.mutedFg }))
-      .child(this.refLink(row, id, k, { color: k.foreground }))
+      .child(Icon(isGh ? "circle-dot" : (lead?.icon ?? "circle"), { size: 15, color: isGh ? k.success : (this.tone(lead?.tone, k) ?? k.mutedFg) }))
+      .child(this.refLink(row, refLabel, k, { color: k.foreground }))
       .child(div().flex_1().min_w(0).truncate().child(c.title))
-      .when(Boolean(statusText), (e) => e.child(Badge(statusText, lead?.tone === "warn" ? "warning" : "outline")))
+      .when(isGh && Boolean(t?.labels?.length), (e) => e.children(t.labels.slice(0, 2).map((l) => Chip(l.name, { color: l.color ? `#${l.color}` : undefined }))))
+      .when(!isGh && Boolean(statusText), (e) => e.child(Badge(statusText, lead?.tone === "warn" ? "warning" : "outline")))
       .when(Boolean(this.timeChip(row.key, k)), (e) => e.child(this.timeChip(row.key, k)))
       .when(Boolean(t?.cost), (e) => e.child(h_flex().id(`cost-${row.key}`).tooltip("Agent cost, estimated from the sessions' transcripts").child(Mono(`~$${t.cost.toFixed(2)} est.`))));
   }
@@ -1260,6 +1290,28 @@ export default class Inbox {
 
   ticketPanel(row, k, cx) {
     const t = (this.model?.tickets ?? []).find((x) => x.id === row.key) ?? {};
+    if (t.source === "github") {
+      const out = [];
+      out.push(
+        this.facts(
+          [
+            ["Repository", t.repo ? Mono(t.repo, { color: k.foreground }) : null],
+            ["Status", Badge(t.status ?? "Open", "outline")],
+            ["Author", t.author ? Mono(`@${t.author}`) : null],
+            ["Assignees", t.assignees?.length ? h_flex().gap(6).flex_wrap().children(t.assignees.map((a) => h_flex().gap(4).items_center().child(Avatar(a.name || a.login, { size: 18 })).child(div().text_size(TEXT.sm).child(a.login)))) : null],
+            ["Time", this.timeChip(row.key, k)],
+            ["Agent cost", t.cost ? Mono(`~$${t.cost.toFixed(2)} estimated`, { color: k.foreground }) : null],
+            ["Labels", t.labels?.length ? h_flex().gap(4).flex_wrap().children(t.labels.map((l) => Chip(l.name, { color: l.color ? `#${l.color}` : undefined }))) : null],
+          ],
+          k,
+        ),
+      );
+      if (t.body) out.push(this.section("Description", [div().text_size(TEXT.sm).text_color(k.mutedFg).child(t.body.slice(0, 700))], k));
+      const prs = (row.children ?? []).filter((r) => r.kind === "pr");
+      if (prs.length) out.push(this.section(`${prs.length} PR${prs.length === 1 ? "" : "s"}`, prs.map((p) => h_flex().id(`tpr-${p.path}`).gap(8).items_center().p(6).rounded(RADIUS.md).cursor_pointer().hover((s) => s.bg(k.accent)).on_click((_e, cx) => (this.goTo(p.key, cx), cx.notify())).children(p.cells.lead.map((l) => Icon(l.icon, { size: 13, color: this.tone(l.tone, k) ?? k.mutedFg }))).child(Mono(p.cells.ref)).child(div().flex_1().min_w(0).truncate().text_size(TEXT.sm).child(p.cells.title))), k));
+      out.push(this.section("From the inbox", [this.infoBlock(row, k)], k));
+      return out;
+    }
     const got = this.detail("ticket_card", { id: row.key }, row.key, cx);
     const card = got.value && !got.value.error ? got.value : null;
     const states = card?.states ?? [];

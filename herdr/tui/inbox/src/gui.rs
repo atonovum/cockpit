@@ -147,11 +147,17 @@ fn tickets(data: &Value, inputs: &Inputs) -> Vec<Value> {
         .map(|t| {
             let id = s(t, "id");
             let prs: Vec<&Value> = list(data, "mine").iter().filter(|pr| has_ticket(s(pr, "branch"), id)).map(|pr| &pr["url"]).collect();
-            json!({
+            let mut item = json!({
                 "id": id, "title": t["title"], "url": t["url"], "status": t["status"], "statusType": t["statusType"],
                 "project": t["project"], "parentId": t["parentId"], "prs": prs,
                 "cost": inputs.costs.get(id).copied().filter(|c| *c != 0.0), "secs": inputs.secs.get(&id.to_uppercase()),
-            })
+            });
+            for k in ["repo", "number", "source", "author", "assignees", "labels", "body", "updatedAt"] {
+                if !t[k].is_null() {
+                    item[k] = t[k].clone();
+                }
+            }
+            item
         })
         .collect()
 }
